@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::undo::UndoJournal;
 
+/// 実行中だけ使う一時ファイル名の先頭。
+pub(crate) const TEMP_PREFIX: &str = ".~flexren-";
+
 /// 1 件のリネーム操作。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
@@ -148,7 +151,7 @@ fn unique_temp_path(parent: &Path, i: usize) -> PathBuf {
     let pid = std::process::id();
     let mut n = 0u32;
     loop {
-        let candidate = parent.join(format!(".~flexren-{pid}-{nanos}-{i}-{n}.tmp"));
+        let candidate = parent.join(format!("{TEMP_PREFIX}{pid}-{nanos}-{i}-{n}.tmp"));
         if fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
@@ -158,15 +161,13 @@ fn unique_temp_path(parent: &Path, i: usize) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
-    use renamer_core::{FileEntry, PlanOptions, RenameRule, RuleEntry, build_plan};
+    use renamer_core::{FileEntry, Rule, RuleKind, build_plan};
 
     use super::*;
     use crate::test_util::TempDir;
     use crate::undo::undo;
 
-    fn plan_for(paths: &[PathBuf], dirs: &[bool], rules: Vec<RenameRule>) -> RenamePlan {
+    fn plan_for(paths: &[PathBuf], dirs: &[bool], rules: &[Rule]) -> RenamePlan {
         let entries: Vec<FileEntry> = paths
             .iter()
             .zip(dirs)
@@ -175,22 +176,19 @@ mod tests {
                 is_dir: *d,
             })
             .collect();
-        let rules: Vec<RuleEntry> = rules.into_iter().map(RuleEntry::new).collect();
-        build_plan(
-            &entries,
-            &rules,
-            &PlanOptions::default(),
-            &HashSet::new(),
-            |p| p.symlink_metadata().is_ok(),
-        )
+        build_plan(&entries, rules, |p| p.symlink_metadata().is_ok())
     }
 
-    fn replace(from: &str, to: &str) -> RenameRule {
-        RenameRule::Replace {
-            from: from.into(),
-            to: to.into(),
-            case_sensitive: true,
+    fn rule(kind: RuleKind, a: &str, b: &str) -> Rule {
+        Rule {
+            a: a.into(),
+            b: b.into(),
+            ..Rule::new(kind)
         }
+    }
+
+    fn replace(from: &str, to: &str) -> Rule {
+        rule(RuleKind::Replace, from, to)
     }
 
     #[test]
@@ -201,7 +199,7 @@ mod tests {
         let plan = plan_for(
             &[a.clone(), b.clone()],
             &[false, false],
-            vec![replace("a", "x"), replace("b", "a"), replace("x", "b")],
+            &[replace("a", "x"), replace("b", "a"), replace("x", "b")],
         );
         assert!(plan.can_execute());
         let journal = execute_plan(&plan).unwrap();
@@ -217,13 +215,7 @@ mod tests {
     fn case_only_change() {
         let dir = TempDir::new();
         let a = dir.touch("photo.jpg");
-        let plan = plan_for(
-            &[a],
-            &[false],
-            vec![RenameRule::Case {
-                mode: renamer_core::CaseMode::Upper,
-            }],
-        );
+        let plan = plan_for(&[a], &[false], &[rule(RuleKind::Case, "upper", "")]);
         execute_plan(&plan).unwrap();
         let names: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -240,9 +232,7 @@ mod tests {
         let plan = plan_for(
             &[sub, f],
             &[true, false],
-            vec![RenameRule::Prefix {
-                value: "new_".into(),
-            }],
+            &[rule(RuleKind::Prefix, "new_", "")],
         );
         let journal = execute_plan(&plan).unwrap();
         assert!(dir.path().join("new_sub/new_file.txt").exists());
@@ -255,11 +245,7 @@ mod tests {
     fn rollback_when_destination_appears() {
         let dir = TempDir::new();
         let a = dir.touch("a.txt");
-        let plan = plan_for(
-            &[a.clone()],
-            &[false],
-            vec![RenameRule::Prefix { value: "x".into() }],
-        );
+        let plan = plan_for(&[a.clone()], &[false], &[rule(RuleKind::Prefix, "x", "")]);
         // プラン作成後に変更先が作られた場合
         dir.touch("xa.txt");
         assert!(execute_plan(&plan).is_err());

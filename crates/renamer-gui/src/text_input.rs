@@ -125,16 +125,6 @@ impl TextInput {
         &self.content
     }
 
-    /// プログラムから値を設定する（`Changed` は発行しない）。
-    pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.content = text.into();
-        let len = self.content.len();
-        self.selected_range = len..len;
-        self.selection_reversed = false;
-        self.marked_range = None;
-        cx.notify();
-    }
-
     // ------------------------------------------------------------ アクション
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {

@@ -1,8 +1,12 @@
 //! 画面の各領域。いずれも `RenamerView` の描画メソッドとして実装する。
 
-mod dropdown;
-mod file_list;
+mod files;
+mod header;
 mod layout;
-mod rule_panel;
-mod status_bar;
-mod toolbar;
+mod overlay;
+mod popup;
+mod preview;
+mod rules;
+
+pub(crate) use layout::SCROLLBAR;
+pub(crate) use rules::DraggedRule;

@@ -1,60 +1,19 @@
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
-
-/// 走査で得られた 1 エントリ。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// リネーム対象の 1 項目。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
     pub path: PathBuf,
     pub is_dir: bool,
 }
 
-/// リネーム対象の種類。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TargetType {
-    #[default]
-    Files,
-    Directories,
-    Both,
-}
-
-impl TargetType {
-    pub const ALL: [Self; 3] = [Self::Files, Self::Directories, Self::Both];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Files => "ファイル",
-            Self::Directories => "フォルダ",
-            Self::Both => "ファイルとフォルダ",
-        }
-    }
-
-    pub fn accepts(self, is_dir: bool) -> bool {
-        match self {
-            Self::Files => !is_dir,
-            Self::Directories => is_dir,
-            Self::Both => true,
-        }
-    }
-}
-
-/// プラン生成時のオプション。名前の検査は実行中の OS に合わせて自動で行う。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PlanOptions {
-    /// true のとき拡張子を含めた名前全体にルールを適用する。
-    pub include_extension: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CandidateStatus {
     /// リネーム可能。
     Ready,
     /// 名前が変わらない。
     Unchanged,
-    /// ユーザーが対象外にした。
-    Excluded,
-    /// 変更後の名前が無効。
+    /// 変更後の名前が無効、または元の項目がない。
     Invalid(String),
     /// 重複・既存ファイルと衝突。
     Conflict(String),
@@ -76,7 +35,7 @@ impl CandidateStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenameCandidate {
     pub source: PathBuf,
     pub destination: PathBuf,

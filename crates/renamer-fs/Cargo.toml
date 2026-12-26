@@ -4,11 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "ファイル走査・安全なリネーム実行・Undo・プリセット保存"
+description = "フォルダ一覧・安全なリネーム実行・Undo・ルールセット保存"
 
 [dependencies]
 renamer-core = { path = "../renamer-core" }
 serde.workspace = true
 serde_json.workspace = true
-walkdir.workspace = true
 tracing.workspace = true
+dirs.workspace = true

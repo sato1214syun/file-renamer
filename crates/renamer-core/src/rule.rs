@@ -1,536 +1,312 @@
-use std::str::FromStr;
+//! リネームルール。JSON の項目名と動作は Scriptable 版（iPad）と共通で、設定を相互に取り込める。
 
-use regex::{Captures, NoExpand, Regex};
-use serde::{Deserialize, Serialize};
+use regress::{Match, Regex};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::platform::Platform;
 use crate::token::expand_tokens;
 use crate::width::{self, WidthTargets};
 
-/// ルール一覧の 1 行（有効/無効フラグ付き）。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RuleEntry {
-    pub enabled: bool,
-    pub rule: RenameRule,
-}
+/// 1 セットに含められるルール数の上限。
+pub const MAX_RULES: usize = 50;
+const MAX_DIGITS: i64 = 30;
 
-impl RuleEntry {
-    pub fn new(rule: RenameRule) -> Self {
-        Self {
-            enabled: true,
-            rule,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum RenameRule {
-    Replace {
-        from: String,
-        to: String,
-        case_sensitive: bool,
-    },
-    RegexReplace {
-        pattern: String,
-        replacement: String,
-    },
-    Prefix {
-        value: String,
-    },
-    Suffix {
-        value: String,
-    },
-    Insert {
-        position: usize,
-        value: String,
-    },
-    Remove {
-        start: usize,
-        count: usize,
-    },
-    Numbering {
-        start: u64,
-        step: u64,
-        digits: usize,
-        separator: String,
-        position: NumberPosition,
-    },
-    Case {
-        mode: CaseMode,
-    },
-    WidthConvert {
-        direction: WidthDirection,
-        alnum: bool,
-        symbol: bool,
-        space: bool,
-        katakana: bool,
-    },
-    Extension {
-        mode: ExtensionMode,
-        extension: String,
-    },
-}
-
-/// 選択肢を持つ列挙型の共通処理。
-macro_rules! choice_enum {
-    ($name:ident { $($variant:ident => $label:expr),+ $(,)? }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// 保存用のキーと表示名を持つ列挙型。
+macro_rules! keyed_enum {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident = $key:literal => $label:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
         pub enum $name {
-            $($variant),+
+            $(#[serde(rename = $key)] $variant),+
         }
 
         impl $name {
             pub const ALL: &'static [Self] = &[$(Self::$variant),+];
 
-            pub fn label(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $label),+
-                }
+            pub fn key(self) -> &'static str {
+                match self { $(Self::$variant => $key),+ }
             }
 
-            pub fn labels() -> Vec<&'static str> {
-                Self::ALL.iter().map(|v| v.label()).collect()
+            pub fn label(self) -> &'static str {
+                match self { $(Self::$variant => $label),+ }
+            }
+
+            pub fn from_key(key: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|v| v.key() == key)
             }
 
             pub fn index(self) -> usize {
                 Self::ALL.iter().position(|v| *v == self).unwrap_or(0)
             }
-
-            pub fn from_index(i: usize) -> Option<Self> {
-                Self::ALL.get(i).copied()
-            }
         }
     };
 }
 
-choice_enum!(CaseMode {
-    Lower => "小文字",
-    Upper => "大文字",
-    Title => "単語の先頭を大文字",
+keyed_enum!(RuleKind {
+    Replace = "replace" => "文字列置換",
+    Regex = "regex" => "正規表現置換",
+    Prefix = "prefix" => "先頭に追加",
+    Suffix = "suffix" => "末尾に追加",
+    Insert = "insert" => "位置指定で挿入",
+    Delete = "delete" => "文字数削除",
+    Paren = "paren" => "括弧 ( ) と中身を削除",
+    Bracket = "bracket" => "括弧 [ ] と中身を削除",
+    Trim = "trim" => "先頭・末尾の空白を削除",
+    Number = "number" => "連番",
+    Digits = "digits" => "数字の桁数を揃える",
+    Case = "case" => "大文字・小文字",
+    Width = "width" => "全角→半角（NFKC）",
+    Extension = "extension" => "拡張子変更",
+    // ここから下はデスクトップ版だけの処理（Scriptable 版では読み飛ばされる）
+    WidthTypes = "widthtypes" => "全角⇔半角（文字種を指定）",
+    ExtensionCase = "extcase" => "拡張子の大文字・小文字",
 });
 
-choice_enum!(WidthDirection {
-    ToHalf => "全角 → 半角",
-    ToFull => "半角 → 全角",
+keyed_enum!(
+    /// ルールを適用する範囲。
+    Scope {
+        Stem = "stem" => "拡張子を除く",
+        All = "all" => "拡張子を含む",
+    }
+);
+
+keyed_enum!(DeleteFrom {
+    Start = "start" => "先頭から",
+    Pos = "pos" => "位置を指定",
+    End = "end" => "末尾から",
 });
 
-choice_enum!(NumberPosition {
-    Prefix => "先頭",
-    Suffix => "末尾",
+keyed_enum!(Side {
+    Both = "both" => "先頭と末尾",
+    Start = "start" => "先頭のみ",
+    End = "end" => "末尾のみ",
 });
 
-choice_enum!(ExtensionMode {
-    Replace => "置き換え",
-    Lower => "小文字にする",
-    Upper => "大文字にする",
-    Remove => "削除",
+keyed_enum!(Placement {
+    Prefix = "prefix" => "先頭",
+    Suffix = "suffix" => "末尾",
 });
 
-/// GUI で編集する値。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FieldValue {
-    Text(String),
-    Number(String),
-    /// ドロップダウンで選ぶ
-    Choice {
-        options: Vec<&'static str>,
-        selected: usize,
-    },
-    /// チェックボックス
-    Bool(bool),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuleField {
-    pub label: &'static str,
-    pub value: FieldValue,
-    /// `\f0`〜`\f9`（親フォルダ名）を使える欄か
-    pub accepts_tokens: bool,
-}
-
-fn text(label: &'static str, value: &str) -> RuleField {
-    RuleField {
-        label,
-        value: FieldValue::Text(value.to_string()),
-        accepts_tokens: false,
+keyed_enum!(
+    /// 「大文字・小文字」の変換方法。値は `Rule::a` に保存する。
+    CaseMode {
+        Lower = "lower" => "小文字",
+        Upper = "upper" => "大文字",
+        Title = "title" => "単語先頭を大文字",
     }
+);
+
+/// 1 件のルール。処理の種類を切り替えても入力値が残るよう、全種類の設定を平らに持つ。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Rule {
+    #[serde(rename = "type")]
+    pub kind: RuleKind,
+    pub enabled: bool,
+    pub scope: Scope,
+    pub a: String,
+    pub b: String,
+    pub position: i64,
+    pub count: i64,
+    pub from: DeleteFrom,
+    /// 括弧の削除で全角の括弧も対象にする
+    pub fullwidth: bool,
+    pub side: Side,
+    pub start: i64,
+    pub step: i64,
+    pub digits: i64,
+    pub placement: Placement,
+    pub ignorecase: bool,
+    // ---- 「全角⇔半角（文字種を指定）」用
+    /// true = 半角 → 全角
+    pub tofull: bool,
+    pub alnum: bool,
+    pub symbol: bool,
+    pub space: bool,
+    pub katakana: bool,
 }
 
-/// `\f0`〜`\f9` を使えるテキスト欄。
-fn token_text(label: &'static str, value: &str) -> RuleField {
-    RuleField {
-        accepts_tokens: true,
-        ..text(label, value)
-    }
-}
-
-fn number(label: &'static str, value: impl ToString) -> RuleField {
-    RuleField {
-        label,
-        value: FieldValue::Number(value.to_string()),
-        accepts_tokens: false,
-    }
-}
-
-fn choice(label: &'static str, options: Vec<&'static str>, selected: usize) -> RuleField {
-    RuleField {
-        label,
-        value: FieldValue::Choice { options, selected },
-        accepts_tokens: false,
-    }
-}
-
-fn flag(label: &'static str, on: bool) -> RuleField {
-    RuleField {
-        label,
-        value: FieldValue::Bool(on),
-        accepts_tokens: false,
-    }
-}
-
-/// 空文字は 0（Default）として扱う。数値として解釈できなければ false。
-fn set_num<T: FromStr + Default>(slot: &mut T, value: &str) -> bool {
-    let value = value.trim();
-    if value.is_empty() {
-        *slot = T::default();
-        return true;
-    }
-    match value.parse::<T>() {
-        Ok(n) => {
-            *slot = n;
-            true
+impl Default for Rule {
+    fn default() -> Self {
+        Self {
+            kind: RuleKind::Replace,
+            enabled: true,
+            scope: Scope::Stem,
+            a: String::new(),
+            b: String::new(),
+            position: 0,
+            count: 1,
+            from: DeleteFrom::Pos,
+            fullwidth: true,
+            side: Side::Both,
+            start: 1,
+            step: 1,
+            digits: 3,
+            placement: Placement::Prefix,
+            ignorecase: false,
+            tofull: false,
+            alnum: true,
+            symbol: true,
+            space: true,
+            katakana: false,
         }
-        Err(_) => false,
     }
 }
 
-fn set_choice<T: Copy>(slot: &mut T, value: Option<T>) -> bool {
-    match value {
-        Some(v) => {
-            *slot = v;
-            true
-        }
-        None => false,
+impl<'de> Deserialize<'de> for Rule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Self::from_json(&value).ok_or_else(|| serde::de::Error::custom("不明なリネームルールです"))
     }
 }
 
-const MAX_DIGITS: usize = 20;
-
-impl RenameRule {
-    /// 「ルールを追加」欄の分類と並び。追加しただけでは名前が変わらない初期値にしている
-    /// （連番・大文字小文字・全角半角を除く）。
-    pub fn template_groups() -> Vec<(&'static str, Vec<RenameRule>)> {
-        vec![
-            (
-                "置換",
-                vec![
-                    Self::Replace {
-                        from: String::new(),
-                        to: String::new(),
-                        case_sensitive: true,
-                    },
-                    Self::RegexReplace {
-                        pattern: String::new(),
-                        replacement: String::new(),
-                    },
-                ],
-            ),
-            (
-                "追加",
-                vec![
-                    Self::Prefix {
-                        value: String::new(),
-                    },
-                    Self::Suffix {
-                        value: String::new(),
-                    },
-                    Self::Insert {
-                        position: 0,
-                        value: String::new(),
-                    },
-                    Self::Numbering {
-                        start: 1,
-                        step: 1,
-                        digits: 3,
-                        separator: "_".to_string(),
-                        position: NumberPosition::Suffix,
-                    },
-                ],
-            ),
-            ("削除", vec![Self::Remove { start: 0, count: 0 }]),
-            (
-                "文字種",
-                vec![
-                    Self::Case {
-                        mode: CaseMode::Lower,
-                    },
-                    Self::WidthConvert {
-                        direction: WidthDirection::ToHalf,
-                        alnum: true,
-                        symbol: true,
-                        space: true,
-                        katakana: false,
-                    },
-                ],
-            ),
-            (
-                "拡張子",
-                vec![Self::Extension {
-                    mode: ExtensionMode::Lower,
-                    extension: String::new(),
-                }],
-            ),
-        ]
-    }
-
-    /// 全テンプレート（分類順）。
-    pub fn templates() -> Vec<RenameRule> {
-        Self::template_groups()
-            .into_iter()
-            .flat_map(|(_, rules)| rules)
-            .collect()
-    }
-
-    pub fn kind_name(&self) -> &'static str {
-        match self {
-            Self::Replace { .. } => "文字列置換",
-            Self::RegexReplace { .. } => "正規表現",
-            Self::Prefix { .. } => "先頭に追加",
-            Self::Suffix { .. } => "末尾に追加",
-            Self::Insert { .. } => "位置を指定して挿入",
-            Self::Remove { .. } => "文字数で削除",
-            Self::Numbering { .. } => "連番",
-            Self::Case { .. } => "大文字/小文字",
-            Self::WidthConvert { .. } => "全角/半角",
-            Self::Extension { .. } => "拡張子",
+impl Rule {
+    pub fn new(kind: RuleKind) -> Self {
+        Self {
+            kind,
+            ..Self::default()
         }
     }
 
-    pub fn summary(&self) -> String {
-        match self {
-            Self::Replace { from, to, .. } => format!("置換 「{from}」→「{to}」"),
-            Self::RegexReplace {
-                pattern,
-                replacement,
-            } => format!("正規表現 /{pattern}/ →「{replacement}」"),
-            Self::Prefix { value } => format!("先頭に「{value}」"),
-            Self::Suffix { value } => format!("末尾に「{value}」"),
-            Self::Insert { position, value } => format!("{position} 文字目に「{value}」"),
-            Self::Remove { start, count } => format!("{start} 文字目から {count} 文字削除"),
-            Self::Numbering {
-                start,
-                step,
-                digits,
-                position,
-                ..
-            } => format!("連番 {}{start} (+{step}, {digits} 桁)", position.label()),
-            Self::Case { mode } => format!("{}に変換", mode.label()),
-            Self::WidthConvert {
-                direction,
-                alnum,
-                symbol,
-                space,
-                katakana,
-            } => {
+    /// JSON から読み込む。足りない項目や型の違う項目は既定値で補い、
+    /// 種類が不明なものだけ `None` にする。
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let o = value.as_object()?;
+        let kind = RuleKind::from_key(o.get("type")?.as_str()?)?;
+        let d = Self::default();
+        let key = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("");
+        Some(Self {
+            kind,
+            enabled: bool_of(o, "enabled", d.enabled),
+            scope: Scope::from_key(key("scope")).unwrap_or(d.scope),
+            a: string_of(o, "a"),
+            b: string_of(o, "b"),
+            position: int_of(o, "position", d.position),
+            count: int_of(o, "count", d.count),
+            from: DeleteFrom::from_key(key("from")).unwrap_or(d.from),
+            fullwidth: bool_of(o, "fullwidth", d.fullwidth),
+            side: Side::from_key(key("side")).unwrap_or(d.side),
+            start: int_of(o, "start", d.start),
+            step: int_of(o, "step", d.step),
+            digits: int_of(o, "digits", d.digits),
+            placement: Placement::from_key(key("placement")).unwrap_or(d.placement),
+            ignorecase: bool_of(o, "ignorecase", d.ignorecase),
+            tofull: bool_of(o, "tofull", d.tofull),
+            alnum: bool_of(o, "alnum", d.alnum),
+            symbol: bool_of(o, "symbol", d.symbol),
+            space: bool_of(o, "space", d.space),
+            katakana: bool_of(o, "katakana", d.katakana),
+        })
+    }
+
+    pub fn case_mode(&self) -> CaseMode {
+        CaseMode::from_key(&self.a).unwrap_or(CaseMode::Lower)
+    }
+
+    fn width_targets(&self) -> WidthTargets {
+        WidthTargets {
+            alnum: self.alnum,
+            symbol: self.symbol,
+            space: self.space,
+            katakana: self.katakana,
+        }
+    }
+
+    /// ルール一覧に表示する 1 行の説明。
+    pub fn detail(&self) -> String {
+        let q = |s: &str| {
+            if s.is_empty() {
+                "…".to_string()
+            } else {
+                format!("「{s}」")
+            }
+        };
+        let full = |s: &str| {
+            if self.fullwidth {
+                s.to_string()
+            } else {
+                String::new()
+            }
+        };
+        let text = match self.kind {
+            RuleKind::Replace | RuleKind::Regex => format!("{} → {}", q(&self.a), q(&self.b)),
+            RuleKind::Prefix | RuleKind::Suffix => q(&self.a),
+            RuleKind::Insert => format!("{}文字目に {}", self.position, q(&self.a)),
+            RuleKind::Delete => match self.from {
+                DeleteFrom::Start => format!("先頭から{}文字", self.count),
+                DeleteFrom::End => format!("末尾から{}文字", self.count),
+                DeleteFrom::Pos => format!("{}文字目から{}文字", self.position, self.count),
+            },
+            RuleKind::Paren => format!("(…){}", full("・（…）")),
+            RuleKind::Bracket => format!("[…]{}", full("・［…］")),
+            RuleKind::Trim => match self.side {
+                Side::Both => "先頭と末尾".into(),
+                Side::Start => "先頭".into(),
+                Side::End => "末尾".into(),
+            },
+            RuleKind::Number => format!(
+                "{}から+{}・{}桁・{}",
+                self.start,
+                self.step,
+                self.digits,
+                self.placement.label()
+            ),
+            RuleKind::Digits => format!("{}桁にゼロ埋め", self.digits),
+            RuleKind::Case => self.case_mode().label().into(),
+            RuleKind::Width => String::new(),
+            RuleKind::Extension => {
+                let ext = self.a.trim_start_matches('.');
+                return if ext.is_empty() {
+                    "拡張子を削除".into()
+                } else {
+                    format!(".{ext}")
+                };
+            }
+            RuleKind::WidthTypes => {
                 let kinds: Vec<&str> = [
-                    (*alnum, "英数字"),
-                    (*symbol, "記号"),
-                    (*space, "スペース"),
-                    (*katakana, "カタカナ"),
+                    (self.alnum, "英数字"),
+                    (self.symbol, "記号"),
+                    (self.space, "スペース"),
+                    (self.katakana, "カタカナ"),
                 ]
                 .into_iter()
                 .filter_map(|(on, name)| on.then_some(name))
                 .collect();
-                let kinds = if kinds.is_empty() {
-                    "対象なし".to_string()
+                let direction = if self.tofull {
+                    "半角→全角"
                 } else {
-                    kinds.join("・")
+                    "全角→半角"
                 };
-                format!("{}（{kinds}）", direction.label())
-            }
-            Self::Extension { mode, extension } => match mode {
-                ExtensionMode::Replace => format!("拡張子を「{extension}」に"),
-                _ => format!("拡張子を{}", mode.label()),
-            },
-        }
-    }
-
-    pub fn fields(&self) -> Vec<RuleField> {
-        match self {
-            Self::Replace {
-                from,
-                to,
-                case_sensitive,
-            } => vec![
-                text("検索文字列", from),
-                token_text("置換後", to),
-                flag("大文字小文字を区別", *case_sensitive),
-            ],
-            Self::RegexReplace {
-                pattern,
-                replacement,
-            } => vec![text("正規表現", pattern), token_text("置換後", replacement)],
-            Self::Prefix { value } => vec![token_text("追加する文字", value)],
-            Self::Suffix { value } => vec![token_text("追加する文字", value)],
-            Self::Insert { position, value } => vec![
-                number("位置 (0 = 先頭)", position),
-                token_text("挿入する文字", value),
-            ],
-            Self::Remove { start, count } => vec![
-                number("開始位置 (0 = 先頭)", start),
-                number("削除する文字数", count),
-            ],
-            Self::Numbering {
-                start,
-                step,
-                digits,
-                separator,
-                position,
-            } => vec![
-                number("開始番号", start),
-                number("増分", step),
-                number("桁数", digits),
-                token_text("区切り文字", separator),
-                choice("位置", NumberPosition::labels(), position.index()),
-            ],
-            Self::Case { mode } => vec![choice("変換", CaseMode::labels(), mode.index())],
-            Self::WidthConvert {
-                direction,
-                alnum,
-                symbol,
-                space,
-                katakana,
-            } => vec![
-                choice("変換", WidthDirection::labels(), direction.index()),
-                flag("英数字", *alnum),
-                flag("記号", *symbol),
-                flag("スペース", *space),
-                flag("カタカナ", *katakana),
-            ],
-            Self::Extension { mode, extension } => vec![
-                choice("操作", ExtensionMode::labels(), mode.index()),
-                text("新しい拡張子", extension),
-            ],
-        }
-    }
-
-    /// テキスト/数値フィールドを更新する。受け付けられない入力なら false。
-    pub fn set_field(&mut self, index: usize, value: &str) -> bool {
-        match (self, index) {
-            (Self::Replace { from, .. }, 0) => {
-                *from = value.to_string();
-                true
-            }
-            (Self::Replace { to, .. }, 1) => {
-                *to = value.to_string();
-                true
-            }
-            (Self::RegexReplace { pattern, .. }, 0) => {
-                *pattern = value.to_string();
-                true
-            }
-            (Self::RegexReplace { replacement, .. }, 1) => {
-                *replacement = value.to_string();
-                true
-            }
-            (Self::Prefix { value: v }, 0) | (Self::Suffix { value: v }, 0) => {
-                *v = value.to_string();
-                true
-            }
-            (Self::Insert { position, .. }, 0) => set_num(position, value),
-            (Self::Insert { value: v, .. }, 1) => {
-                *v = value.to_string();
-                true
-            }
-            (Self::Remove { start, .. }, 0) => set_num(start, value),
-            (Self::Remove { count, .. }, 1) => set_num(count, value),
-            (Self::Numbering { start, .. }, 0) => set_num(start, value),
-            (Self::Numbering { step, .. }, 1) => set_num(step, value),
-            (Self::Numbering { digits, .. }, 2) => {
-                let mut d = *digits;
-                if set_num(&mut d, value) && d <= MAX_DIGITS {
-                    *digits = d;
-                    true
+                if kinds.is_empty() {
+                    format!("{direction}・対象なし")
                 } else {
-                    false
+                    format!("{direction}・{}", kinds.join("・"))
                 }
             }
-            (Self::Numbering { separator, .. }, 3) => {
-                *separator = value.to_string();
-                true
-            }
-            (Self::Extension { extension, .. }, 1) => {
-                *extension = value.to_string();
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// ドロップダウンの選択を反映する。
-    pub fn set_choice(&mut self, index: usize, selected: usize) -> bool {
-        match (self, index) {
-            (Self::Numbering { position, .. }, 4) => {
-                set_choice(position, NumberPosition::from_index(selected))
-            }
-            (Self::Case { mode }, 0) => set_choice(mode, CaseMode::from_index(selected)),
-            (Self::WidthConvert { direction, .. }, 0) => {
-                set_choice(direction, WidthDirection::from_index(selected))
-            }
-            (Self::Extension { mode, .. }, 0) => {
-                set_choice(mode, ExtensionMode::from_index(selected))
-            }
-            _ => false,
-        }
-    }
-
-    /// チェックボックスの状態を反映する。
-    pub fn set_bool(&mut self, index: usize, on: bool) -> bool {
-        let slot = match (self, index) {
-            (Self::Replace { case_sensitive, .. }, 2) => case_sensitive,
-            (Self::WidthConvert { alnum, .. }, 1) => alnum,
-            (Self::WidthConvert { symbol, .. }, 2) => symbol,
-            (Self::WidthConvert { space, .. }, 3) => space,
-            (Self::WidthConvert { katakana, .. }, 4) => katakana,
-            _ => return false,
+            RuleKind::ExtensionCase => return self.case_mode().label().into(),
         };
-        *slot = on;
-        true
+        if self.scope == Scope::All {
+            format!("{text}（拡張子含む）")
+        } else {
+            text
+        }
     }
 
-    /// 正規表現などを事前コンパイルする。エラーは 1 行の日本語メッセージ。
+    /// 正規表現などを事前に準備する。エラーは 1 行の日本語メッセージ。
     pub fn compile(&self) -> Result<CompiledRule<'_>, String> {
+        let flags = if self.ignorecase { "iu" } else { "u" };
         let mut pieces = Vec::new();
-        let regex = match self {
-            Self::Replace {
-                from,
-                case_sensitive: false,
-                ..
-            } if !from.is_empty() => Some(
-                Regex::new(&format!("(?i){}", regex::escape(from)))
-                    .map_err(|e| regex_error_message(&e))?,
-            ),
-            Self::RegexReplace {
-                pattern,
-                replacement,
-            } if !pattern.is_empty() => {
-                let re = Regex::new(pattern).map_err(|e| regex_error_message(&e))?;
-                pieces = parse_replacement(replacement);
-                // captures_len はグループ 0（全体）を含む
-                let groups = re.captures_len() - 1;
-                if let Some(n) = pieces.iter().find_map(|p| match p {
-                    Piece::Group(n) if *n > groups => Some(*n),
-                    _ => None,
-                }) {
-                    return Err(if groups == 0 {
-                        format!("${n} を使うには正規表現に ( ) のグループが必要です")
-                    } else {
-                        format!("${n} に対応するグループがありません（グループは {groups} 個）")
-                    });
-                }
-                Some(re)
+        let regex = match self.kind {
+            _ if self.a.is_empty() => None,
+            RuleKind::Regex => {
+                pieces = parse_replacement(&self.b);
+                Some(Regex::with_flags(&self.a, flags).map_err(|e| regex_error(&e.to_string()))?)
             }
+            RuleKind::Replace if self.ignorecase => Some(
+                Regex::with_flags(&regress::escape(&self.a), flags)
+                    .map_err(|e| regex_error(&e.to_string()))?,
+            ),
             _ => None,
         };
         Ok(CompiledRule {
@@ -541,39 +317,106 @@ impl RenameRule {
     }
 }
 
-/// 置換文字列の構成要素。
+fn bool_of(o: &Map<String, Value>, key: &str, default: bool) -> bool {
+    o.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn string_of(o: &Map<String, Value>, key: &str) -> String {
+    match o.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        Some(v @ (Value::Number(_) | Value::Bool(_))) => v.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn int_of(o: &Map<String, Value>, key: &str, default: i64) -> i64 {
+    match o.get(key) {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(default),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(default),
+        _ => default,
+    }
+}
+
+// ---------------------------------------------------------------- 正規表現
+
+/// 置換文字列の構成要素（JavaScript の `String.replace` と同じ書式）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Piece {
     Literal(String),
-    /// `$1`〜`$9`
-    Group(usize),
+    /// `$&`
+    Whole,
+    /// `` $` ``
+    Before,
+    /// `$'`
+    After,
+    /// `$1`〜`$99`（1〜2 桁の数字のまま保持）
+    Group(String),
+    /// `$<name>`
+    Named(String),
 }
 
-/// `$1`〜`$9` を 1 桁のグループ参照として解釈する（`$1a` は「グループ 1」+「a」）。
-/// `$$` は `$` 1 文字。それ以外の `$` は文字としてそのまま扱う。
 fn parse_replacement(s: &str) -> Vec<Piece> {
+    let chars: Vec<char> = s.chars().collect();
     let mut pieces = Vec::new();
     let mut literal = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
         if c != '$' {
             literal.push(c);
             continue;
         }
-        match chars.peek().copied() {
+        let piece = match chars.get(i) {
             Some('$') => {
-                chars.next();
+                i += 1;
                 literal.push('$');
+                continue;
             }
-            Some(d @ '1'..='9') => {
-                chars.next();
-                if !literal.is_empty() {
-                    pieces.push(Piece::Literal(std::mem::take(&mut literal)));
+            Some('&') => {
+                i += 1;
+                Piece::Whole
+            }
+            Some('`') => {
+                i += 1;
+                Piece::Before
+            }
+            Some('\'') => {
+                i += 1;
+                Piece::After
+            }
+            Some(d) if d.is_ascii_digit() => {
+                let digits: String = chars[i..]
+                    .iter()
+                    .take(2)
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                i += digits.len();
+                Piece::Group(digits)
+            }
+            Some('<') => match chars[i..].iter().position(|c| *c == '>') {
+                Some(end) => {
+                    let name = chars[i + 1..i + end].iter().collect();
+                    i += end + 1;
+                    Piece::Named(name)
                 }
-                pieces.push(Piece::Group(d as usize - '0' as usize));
+                None => {
+                    literal.push('$');
+                    continue;
+                }
+            },
+            _ => {
+                literal.push('$');
+                continue;
             }
-            _ => literal.push('$'),
+        };
+        if !literal.is_empty() {
+            pieces.push(Piece::Literal(std::mem::take(&mut literal)));
         }
+        pieces.push(piece);
     }
     if !literal.is_empty() {
         pieces.push(Piece::Literal(literal));
@@ -581,523 +424,518 @@ fn parse_replacement(s: &str) -> Vec<Piece> {
     pieces
 }
 
-/// regex クレートの複数行のエラーを 1 行の日本語にする。
-fn regex_error_message(e: &regex::Error) -> String {
-    match e {
-        regex::Error::Syntax(detail) => {
-            let lines: Vec<&str> = detail.lines().collect();
-            let error_line = lines.iter().position(|l| l.starts_with("error:"));
-            let message = error_line
-                .map(|i| lines[i].trim_start_matches("error:").trim())
-                .unwrap_or("構文エラー");
-            // エラー行の直前は「    ^^^」の位置表示（先頭 4 文字はインデント）
-            let column = error_line
-                .and_then(|i| i.checked_sub(1))
-                .map(|i| lines[i])
-                .filter(|l| {
-                    let t = l.trim();
-                    !t.is_empty() && t.chars().all(|c| c == '^')
-                })
-                .and_then(|l| l.find('^'))
-                .map(caret_column);
-            let position = column
-                .map(|c| format!("（{c} 文字目）"))
-                .unwrap_or_default();
-            format!(
-                "正規表現の誤り: {}{position}",
-                translate_regex_error(message)
-            )
-        }
-        regex::Error::CompiledTooBig(_) => "正規表現が大きすぎます".to_string(),
-        other => format!("正規表現の誤り: {}", other.to_string().replace('\n', " ")),
-    }
-}
-
-fn caret_column(caret_byte: usize) -> usize {
-    caret_byte.saturating_sub(4) + 1
-}
-
-fn translate_regex_error(msg: &str) -> String {
-    const TABLE: &[(&str, &str)] = &[
-        ("unclosed group", "「)」が足りません"),
-        ("unopened group", "対応する「(」がありません"),
-        ("unclosed character class", "「]」が足りません"),
-        ("unclosed counted repetition", "「}」が足りません"),
-        (
-            "repetition operator missing expression",
-            "* + ? { } の前に対象の文字がありません",
-        ),
-        (
-            "incomplete escape sequence",
-            "末尾の「\\」の後に文字がありません",
-        ),
-        (
-            "unrecognized escape sequence",
-            "使えないエスケープ（\\）です",
-        ),
-        (
-            "invalid character class range",
-            "[ ] 内の範囲の順序が逆です",
-        ),
-        ("look-around", "先読み・後読みは使えません"),
-        (
-            "backreferences are not supported",
-            "後方参照（\\1 など）は使えません",
-        ),
-        ("empty character class", "空の [ ] は使えません"),
-        (
-            "invalid repetition count range",
-            "{ } 内の回数の範囲が不正です",
-        ),
-        ("duplicate capture group name", "グループ名が重複しています"),
-    ];
-    TABLE
-        .iter()
-        .find(|(en, _)| msg.starts_with(en))
-        .map(|(_, ja)| ja.to_string())
-        .unwrap_or_else(|| msg.to_string())
-}
-
-/// 名前を「本体」と「拡張子」に分けて保持する作業用構造体。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NameParts {
-    pub base: String,
-    pub ext: Option<String>,
-    pub is_dir: bool,
-}
-
-impl NameParts {
-    pub fn new(name: &str, is_dir: bool, include_extension: bool) -> Self {
-        if is_dir || include_extension {
-            Self {
-                base: name.to_string(),
-                ext: None,
-                is_dir,
+/// `pieces` を 1 か所の一致に当てはめる。`literals` は記号を展開済みの固定文字列。
+fn substitute(pieces: &[Piece], literals: &[String], text: &str, m: &Match) -> String {
+    let groups = m.groups().count() - 1;
+    let group = |n: usize| m.group(n).map(|r| &text[r]).unwrap_or("");
+    let mut out = String::new();
+    for (piece, literal) in pieces.iter().zip(literals) {
+        match piece {
+            Piece::Literal(_) => out.push_str(literal),
+            Piece::Whole => out.push_str(&text[m.range()]),
+            Piece::Before => out.push_str(&text[..m.start()]),
+            Piece::After => out.push_str(&text[m.end()..]),
+            Piece::Group(digits) => {
+                let whole: usize = digits.parse().unwrap_or(0);
+                let first: usize = digits[..1].parse().unwrap_or(0);
+                if (1..=groups).contains(&whole) {
+                    out.push_str(group(whole));
+                } else if digits.len() == 2 && (1..=groups).contains(&first) {
+                    out.push_str(group(first));
+                    out.push_str(&digits[1..]);
+                } else {
+                    // 対応するグループがなければ文字のまま
+                    out.push('$');
+                    out.push_str(digits);
+                }
             }
-        } else {
-            let (base, ext) = split_extension(name);
-            Self { base, ext, is_dir }
-        }
-    }
-
-    pub fn into_name(self) -> String {
-        join_extension(self.base, self.ext)
-    }
-}
-
-/// `photo.tar.gz` → (`photo.tar`, `gz`)。`.bashrc` のような先頭ドットのみの名前は拡張子なし。
-pub fn split_extension(name: &str) -> (String, Option<String>) {
-    match name.rfind('.') {
-        Some(i) if i > 0 && i + 1 < name.len() => {
-            (name[..i].to_string(), Some(name[i + 1..].to_string()))
-        }
-        _ => (name.to_string(), None),
-    }
-}
-
-fn join_extension(base: String, ext: Option<String>) -> String {
-    match ext {
-        Some(ext) => format!("{base}.{ext}"),
-        None => base,
-    }
-}
-
-fn title_case(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut word_start = true;
-    for ch in s.chars() {
-        if ch.is_alphanumeric() {
-            if word_start {
-                out.extend(ch.to_uppercase());
-            } else {
-                out.extend(ch.to_lowercase());
+            Piece::Named(name) => {
+                if m.named_groups().next().is_none() {
+                    out.push_str(&format!("$<{name}>"));
+                } else if let Some(r) = m.named_group(name) {
+                    out.push_str(&text[r]);
+                }
             }
-            word_start = false;
-        } else {
-            out.push(ch);
-            word_start = true;
         }
     }
     out
 }
 
+fn regex_error(message: &str) -> String {
+    const TABLE: &[(&str, &str)] = &[
+        ("Unbalanced parenthesis", "( ) の対応が取れていません"),
+        ("Unbalanced bracket", "[ ] の対応が取れていません"),
+        ("Invalid character escape", "使えないエスケープ（\\）です"),
+        ("Incomplete escape", "末尾の「\\」の後に文字がありません"),
+        ("Unterminated escape", "末尾の「\\」の後に文字がありません"),
+        ("Invalid character range", "[ ] 内の範囲の順序が逆です"),
+        ("Invalid quantifier", "{ } の回数の指定が不正です"),
+        ("Invalid braced quantifier", "{ } の回数の指定が不正です"),
+        (
+            "Quantifier not allowed here",
+            "* + ? { } の前に対象の文字がありません",
+        ),
+        (
+            "Invalid atom character",
+            "* + ? ] } などの記号の位置が不正です（文字として使うには \\ を付けます）",
+        ),
+        ("Duplicate capture group name", "グループ名が重複しています"),
+        ("Invalid property name", "\\p{ } の名前が不正です"),
+        (
+            "Invalid named backreference syntax",
+            "\\k<名前> の書式が不正です",
+        ),
+    ];
+    let detail = TABLE
+        .iter()
+        .find(|(en, _)| message.contains(en))
+        .map(|(_, ja)| ja.to_string())
+        .unwrap_or_else(|| message.replace('\n', " "));
+    format!("正規表現の誤り: {detail}")
+}
+
+// ---------------------------------------------------------------- 適用
+
+/// `photo.tar.gz` → (`photo.tar`, `.gz`)。`.bashrc` のような先頭ドットのみの名前は拡張子なし。
+pub fn split_extension(name: &str) -> (&str, &str) {
+    let lead = name.len() - name.trim_start_matches('.').len();
+    match name.rfind('.') {
+        Some(i) if i > 0 && i >= lead => name.split_at(i),
+        _ => (name, ""),
+    }
+}
+
 /// ルール適用時の項目ごとの情報。
 #[derive(Debug, Clone, Copy)]
 pub struct ApplyContext<'a> {
-    /// 対象項目の通し番号（0 始まり、除外項目は数えない）
+    /// 対象項目の通し番号（0 始まり）
     pub index: usize,
+    pub is_dir: bool,
     /// 親フォルダ名（`[0]` = 直接の親）。`\f0`〜`\f9` の展開に使う
     pub parents: &'a [String],
 }
 
 pub struct CompiledRule<'a> {
-    rule: &'a RenameRule,
+    rule: &'a Rule,
     regex: Option<Regex>,
     pieces: Vec<Piece>,
 }
 
 impl CompiledRule<'_> {
-    pub fn apply(&self, parts: &mut NameParts, ctx: &ApplyContext<'_>) {
-        let expand = |s: &str| expand_tokens(s, ctx.parents);
-        match self.rule {
-            RenameRule::Replace { from, to, .. } => {
-                if from.is_empty() {
-                    return;
-                }
-                let to = expand(to);
-                parts.base = match &self.regex {
-                    Some(re) => re.replace_all(&parts.base, NoExpand(&to)).into_owned(),
-                    None => parts.base.replace(from.as_str(), &to),
+    /// 名前全体を受け取り、ルールを適用した名前を返す。
+    pub fn apply(&self, name: &str, ctx: &ApplyContext<'_>) -> String {
+        let r = self.rule;
+        let (stem, ext) = if ctx.is_dir {
+            (name, "")
+        } else {
+            split_extension(name)
+        };
+        match r.kind {
+            RuleKind::Extension if ctx.is_dir => return name.to_string(),
+            RuleKind::Extension => {
+                let new_ext = r.a.trim_start_matches('.');
+                return if new_ext.is_empty() {
+                    stem.to_string()
+                } else {
+                    format!("{stem}.{new_ext}")
                 };
             }
-            RenameRule::RegexReplace { .. } => {
+            RuleKind::ExtensionCase => {
+                return format!("{stem}{}", change_case(ext, r.case_mode()));
+            }
+            _ => {}
+        }
+        if r.scope == Scope::All {
+            self.apply_text(name, ctx)
+        } else {
+            self.apply_text(stem, ctx) + ext
+        }
+    }
+
+    fn apply_text(&self, text: &str, ctx: &ApplyContext<'_>) -> String {
+        let r = self.rule;
+        let expand = |s: &str| expand_tokens(s, ctx.parents);
+        match r.kind {
+            RuleKind::Replace if r.a.is_empty() => text.to_string(),
+            RuleKind::Replace => {
+                let to = expand(&r.b);
+                match &self.regex {
+                    Some(re) => re.replace_all_with(text, |_: &Match| to.clone()),
+                    None => text.replace(&r.a, &to),
+                }
+            }
+            RuleKind::Regex => {
                 let Some(re) = &self.regex else {
-                    return;
+                    return text.to_string();
                 };
-                // 展開はファイルごとに 1 回だけ行う（グループの中身は展開しない）
+                // 展開は固定文字列だけに行う（グループの中身は展開しない）
                 let literals: Vec<String> = self
                     .pieces
                     .iter()
                     .map(|p| match p {
                         Piece::Literal(s) => expand(s),
-                        Piece::Group(_) => String::new(),
+                        _ => String::new(),
                     })
                     .collect();
-                parts.base = re
-                    .replace_all(&parts.base, |caps: &Captures<'_>| {
-                        let mut out = String::new();
-                        for (piece, literal) in self.pieces.iter().zip(&literals) {
-                            match piece {
-                                Piece::Literal(_) => out.push_str(literal),
-                                Piece::Group(n) => {
-                                    if let Some(m) = caps.get(*n) {
-                                        out.push_str(m.as_str());
-                                    }
-                                }
-                            }
-                        }
-                        out
-                    })
-                    .into_owned();
+                re.replace_all_with(text, |m: &Match| {
+                    substitute(&self.pieces, &literals, text, m)
+                })
             }
-            RenameRule::Prefix { value } => parts.base.insert_str(0, &expand(value)),
-            RenameRule::Suffix { value } => parts.base.push_str(&expand(value)),
-            RenameRule::Insert { position, value } => {
-                let byte = parts
-                    .base
-                    .char_indices()
-                    .nth(*position)
-                    .map(|(i, _)| i)
-                    .unwrap_or(parts.base.len());
-                parts.base.insert_str(byte, &expand(value));
+            RuleKind::Prefix => expand(&r.a) + text,
+            RuleKind::Suffix => text.to_string() + &expand(&r.a),
+            RuleKind::Insert => {
+                let (head, tail) = split_at_char(text, to_len(r.position));
+                format!("{head}{}{tail}", expand(&r.a))
             }
-            RenameRule::Remove { start, count } => {
-                parts.base = parts
-                    .base
-                    .chars()
-                    .enumerate()
-                    .filter(|(i, _)| *i < *start || *i >= start.saturating_add(*count))
-                    .map(|(_, c)| c)
-                    .collect();
-            }
-            RenameRule::Numbering {
-                start,
-                step,
-                digits,
-                separator,
-                position,
-            } => {
-                let n = start.saturating_add((ctx.index as u64).saturating_mul(*step));
-                let num = format!("{n:0width$}", width = *digits);
-                let separator = expand(separator);
-                parts.base = match position {
-                    NumberPosition::Prefix => format!("{num}{separator}{}", parts.base),
-                    NumberPosition::Suffix => format!("{}{separator}{num}", parts.base),
+            RuleKind::Delete => {
+                let count = to_len(r.count);
+                let start = match r.from {
+                    DeleteFrom::Start => 0,
+                    DeleteFrom::Pos => to_len(r.position),
+                    DeleteFrom::End => text.chars().count().saturating_sub(count),
                 };
+                let (head, rest) = split_at_char(text, start);
+                format!("{head}{}", split_at_char(rest, count).1)
             }
-            RenameRule::Case { mode } => {
-                parts.base = match mode {
-                    CaseMode::Lower => parts.base.to_lowercase(),
-                    CaseMode::Upper => parts.base.to_uppercase(),
-                    CaseMode::Title => title_case(&parts.base),
-                };
-            }
-            RenameRule::WidthConvert {
-                direction,
-                alnum,
-                symbol,
-                space,
-                katakana,
-            } => {
-                let targets = WidthTargets {
-                    alnum: *alnum,
-                    symbol: *symbol,
-                    space: *space,
-                    katakana: *katakana,
-                };
-                parts.base = match direction {
-                    WidthDirection::ToHalf => {
-                        width::to_half(&parts.base, &targets, Platform::current())
-                    }
-                    WidthDirection::ToFull => width::to_full(&parts.base, &targets),
-                };
-            }
-            RenameRule::Extension { mode, extension } => {
-                if parts.is_dir {
-                    return;
-                }
-                // 「拡張子もルール対象」モードでは ext が None なので一時的に分割する。
-                let merged = parts.ext.is_none();
-                let (base, mut ext) = if merged {
-                    split_extension(&parts.base)
+            RuleKind::Paren | RuleKind::Bracket => {
+                let (half, full) = if r.kind == RuleKind::Paren {
+                    (('(', ')'), ('（', '）'))
                 } else {
-                    (parts.base.clone(), parts.ext.clone())
+                    (('[', ']'), ('［', '］'))
                 };
-                match mode {
-                    ExtensionMode::Replace => {
-                        let new_ext = extension.trim_start_matches('.');
-                        if !new_ext.is_empty() {
-                            ext = Some(new_ext.to_string());
-                        }
-                    }
-                    ExtensionMode::Lower => ext = ext.map(|e| e.to_lowercase()),
-                    ExtensionMode::Upper => ext = ext.map(|e| e.to_uppercase()),
-                    ExtensionMode::Remove => ext = None,
-                }
-                if merged {
-                    parts.base = join_extension(base, ext);
+                let text = remove_enclosed(text, half);
+                if r.fullwidth {
+                    remove_enclosed(&text, full)
                 } else {
-                    parts.base = base;
-                    parts.ext = ext;
+                    text
                 }
             }
+            RuleKind::Trim => {
+                let space = |c: char| c.is_whitespace() || c == '\u{feff}';
+                match r.side {
+                    Side::Both => text.trim_matches(space),
+                    Side::Start => text.trim_start_matches(space),
+                    Side::End => text.trim_end_matches(space),
+                }
+                .to_string()
+            }
+            RuleKind::Number => {
+                let n = r
+                    .start
+                    .saturating_add((ctx.index as i64).saturating_mul(r.step));
+                let n = pad_zero(&n.to_string(), r.digits.clamp(0, MAX_DIGITS));
+                let separator = expand(&r.a);
+                match r.placement {
+                    Placement::Prefix => format!("{n}{separator}{text}"),
+                    Placement::Suffix => format!("{text}{separator}{n}"),
+                }
+            }
+            RuleKind::Digits => pad_numbers(text, r.digits.clamp(1, MAX_DIGITS)),
+            RuleKind::Case => change_case(text, r.case_mode()),
+            RuleKind::Width => nfkc(text, Platform::current()),
+            RuleKind::WidthTypes if r.tofull => width::to_full(text, &r.width_targets()),
+            RuleKind::WidthTypes => width::to_half(text, &r.width_targets(), Platform::current()),
+            RuleKind::Extension | RuleKind::ExtensionCase => text.to_string(),
         }
     }
+}
+
+fn to_len(n: i64) -> usize {
+    usize::try_from(n).unwrap_or(0)
+}
+
+/// 先頭から `n` 文字目で分ける。
+fn split_at_char(s: &str, n: usize) -> (&str, &str) {
+    let byte = s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+    s.split_at(byte)
+}
+
+/// 括弧と中身を、括弧ごとに最短一致で削除する。
+fn remove_enclosed(s: &str, (open, close): (char, char)) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find(open) {
+        let Some(len) = rest[start..].find(close) else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        rest = &rest[start + len + close.len_utf8()..];
+    }
+    out + rest
+}
+
+fn pad_zero(s: &str, width: i64) -> String {
+    let missing = to_len(width).saturating_sub(s.chars().count());
+    "0".repeat(missing) + s
+}
+
+/// 文字列中の数字の並びをそれぞれゼロ埋めする。長い数字はそのまま。
+fn pad_numbers(s: &str, width: i64) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut number = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            number.push(c);
+            continue;
+        }
+        if !number.is_empty() {
+            out.push_str(&pad_zero(&number, width));
+            number.clear();
+        }
+        out.push(c);
+    }
+    if !number.is_empty() {
+        out.push_str(&pad_zero(&number, width));
+    }
+    out
+}
+
+fn change_case(s: &str, mode: CaseMode) -> String {
+    match mode {
+        CaseMode::Lower => s.to_lowercase(),
+        CaseMode::Upper => s.to_uppercase(),
+        CaseMode::Title => {
+            let mut out = String::with_capacity(s.len());
+            let mut word_start = true;
+            for c in s.to_lowercase().chars() {
+                if word_start && c.is_alphabetic() {
+                    out.extend(c.to_uppercase());
+                } else {
+                    out.push(c);
+                }
+                word_start = !c.is_alphanumeric();
+            }
+            out
+        }
+    }
+}
+
+/// NFKC 正規化。変換するとファイル名に使えなくなる文字（Windows の「：」など）は残す。
+fn nfkc(s: &str, platform: Platform) -> String {
+    let keep = |c: char| {
+        !platform.is_forbidden_char(c)
+            && std::iter::once(c)
+                .nfkc()
+                .any(|n| platform.is_forbidden_char(n))
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut run = String::new();
+    for c in s.chars() {
+        if keep(c) {
+            out.extend(run.nfkc());
+            run.clear();
+            out.push(c);
+        } else {
+            run.push(c);
+        }
+    }
+    out.extend(run.nfkc());
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn run_with(rule: RenameRule, name: &str, index: usize, parents: &[&str]) -> String {
-        let parents: Vec<String> = parents.iter().map(|s| s.to_string()).collect();
-        let compiled = rule.compile().unwrap();
-        let mut parts = NameParts::new(name, false, false);
-        compiled.apply(
-            &mut parts,
-            &ApplyContext {
-                index,
-                parents: &parents,
-            },
-        );
-        parts.into_name()
-    }
-
-    fn run(rule: RenameRule, name: &str, index: usize) -> String {
-        run_with(rule, name, index, &[])
-    }
-
-    fn regex(pattern: &str, replacement: &str) -> RenameRule {
-        RenameRule::RegexReplace {
-            pattern: pattern.into(),
-            replacement: replacement.into(),
+    fn rule(kind: RuleKind, a: &str, b: &str) -> Rule {
+        Rule {
+            a: a.into(),
+            b: b.into(),
+            ..Rule::new(kind)
         }
     }
 
-    #[test]
-    fn replace_case_insensitive() {
-        let rule = RenameRule::Replace {
-            from: "img".into(),
-            to: "Photo".into(),
-            case_sensitive: false,
-        };
-        assert_eq!(run(rule, "IMG_0001.JPG", 0), "Photo_0001.JPG");
+    fn run_with(rule: &Rule, name: &str, index: usize, parents: &[&str]) -> String {
+        let parents: Vec<String> = parents.iter().map(|s| s.to_string()).collect();
+        rule.compile().unwrap().apply(
+            name,
+            &ApplyContext {
+                index,
+                is_dir: false,
+                parents: &parents,
+            },
+        )
+    }
+
+    fn run(rule: &Rule, name: &str) -> String {
+        run_with(rule, name, 0, &[])
+    }
+
+    fn regex(a: &str, b: &str) -> Rule {
+        rule(RuleKind::Regex, a, b)
     }
 
     #[test]
-    fn empty_replace_is_noop() {
-        let rule = RenameRule::Replace {
-            from: String::new(),
-            to: "x".into(),
-            case_sensitive: true,
-        };
-        assert_eq!(run(rule, "a.txt", 0), "a.txt");
+    fn replace_and_scope() {
+        let mut r = rule(RuleKind::Replace, "a", "x");
+        assert_eq!(run(&r, "aAa.dat"), "xAx.dat");
+        r.scope = Scope::All;
+        assert_eq!(run(&r, "aAa.dat"), "xAx.dxt");
+        r.ignorecase = true;
+        r.b = "$1".into();
+        assert_eq!(run(&r, "aA.dat"), "$1$1.d$1t");
+        assert_eq!(run(&rule(RuleKind::Replace, "", "x"), "a.txt"), "a.txt");
+        // 大文字小文字を無視しても、検索文字列は正規表現として扱わない
+        let mut r = rule(RuleKind::Replace, "(1-A)", "");
+        r.ignorecase = true;
+        assert_eq!(run(&r, "x(1-a).txt"), "x.txt");
     }
 
     #[test]
-    fn regex_groups_followed_by_text() {
+    fn regex_replacement_like_javascript() {
         assert_eq!(
-            run(regex(r"(\d+)_(\w+)", "$2_$1"), "001_abc.txt", 0),
-            "abc_001.txt"
+            run(&regex(r"(\d+)_(\w+)", "$2_$1"), "01_ab.txt"),
+            "ab_01.txt"
         );
-        assert_eq!(run(regex(r"(\d+)", "$1a"), "x12.txt", 0), "x12a.txt");
-        assert_eq!(run(regex(r"(\d)(\d)", "$2$1"), "12.txt", 0), "21.txt");
-        assert_eq!(run(regex(r"(a)", "$10"), "a.txt", 0), "a0.txt");
+        assert_eq!(run(&regex("(a)", "$10"), "a.txt"), "a0.txt");
+        assert_eq!(run(&regex("a", "$$$&"), "a.txt"), "$a.txt");
+        assert_eq!(run(&regex("a", "$1"), "a.txt"), "$1.txt");
+        assert_eq!(run(&regex("b", "[$`|$']"), "abc.txt"), "a[a|c]c.txt");
+        assert_eq!(run(&regex("(?<n>b)", "$<n>$<n>"), "abc.txt"), "abbc.txt");
+        assert_eq!(run(&regex("^", "x"), "abc.txt"), "xabc.txt");
     }
 
     #[test]
-    fn regex_dollar_literals() {
-        assert_eq!(run(regex("a", "$$"), "a.txt", 0), "$.txt");
-        assert_eq!(run(regex("a", "$x$"), "a.txt", 0), "$x$.txt");
-    }
-
-    #[test]
-    fn regex_missing_group_is_error() {
-        assert!(regex("a", "$1").compile().is_err());
-        assert!(regex("(a)", "$2").compile().is_err());
-        assert!(regex("(a)", "$1").compile().is_ok());
+    fn regex_supports_javascript_syntax() {
+        assert_eq!(run(&regex(r"(?<=_)\d+", "N"), "1_23.txt"), "1_N.txt");
+        assert_eq!(run(&regex(r"(.)\1", "$1"), "aabb.txt"), "ab.txt");
+        // \d は半角数字のみ
+        assert_eq!(run(&regex(r"\d", ""), "1１.txt"), "１.txt");
+        let mut r = regex("IMG", "");
+        r.ignorecase = true;
+        assert_eq!(run(&r, "img1.jpg"), "1.jpg");
     }
 
     #[test]
     fn regex_error_is_single_line_japanese() {
-        let err = match regex("ab(", "").compile() {
-            Err(e) => e,
-            Ok(_) => panic!("should fail"),
-        };
-        assert!(!err.contains('\n'), "{err}");
-        assert!(err.contains("「)」が足りません"), "{err}");
-        assert!(err.contains("3 文字目"), "{err}");
+        for pattern in ["ab(", "[a", "*", "a)"] {
+            let err = regex(pattern, "").compile().err().expect(pattern);
+            assert!(err.starts_with("正規表現の誤り") && !err.contains('\n'));
+            assert!(
+                err.contains("( )") || err.contains("[ ]") || err.contains('*'),
+                "{err}"
+            );
+        }
     }
 
     #[test]
     fn parent_folder_tokens() {
         let parents = ["旅行", "2024"];
-        let rule = RenameRule::Prefix {
-            value: r"\f1_\f0_".into(),
-        };
-        assert_eq!(run_with(rule, "a.jpg", 0, &parents), "2024_旅行_a.jpg");
-
-        let rule = regex(r"^IMG", r"\f0$$");
-        assert_eq!(run_with(rule, "IMG1.jpg", 0, &parents), "旅行$1.jpg");
-
+        let r = rule(RuleKind::Prefix, r"\f1_\f0_", "");
+        assert_eq!(run_with(&r, "a.jpg", 0, &parents), "2024_旅行_a.jpg");
         // グループの中身に \f0 が含まれていても展開しない
-        let rule = regex(r"(.+)", r"$1-\f0");
-        assert_eq!(run_with(rule, r"x\f0.txt", 0, &parents), r"x\f0-旅行.txt");
-
-        let rule = RenameRule::Numbering {
-            start: 1,
-            step: 1,
-            digits: 2,
-            separator: r"_\f0_".into(),
-            position: NumberPosition::Prefix,
-        };
-        assert_eq!(run_with(rule, "a.jpg", 0, &parents), "01_旅行_a.jpg");
+        let r = regex("(.+)", r"$1-\f0");
+        assert_eq!(run_with(&r, r"x\f0.txt", 0, &parents), r"x\f0-旅行.txt");
     }
 
     #[test]
-    fn numbering_suffix() {
-        let rule = RenameRule::Numbering {
-            start: 1,
-            step: 2,
-            digits: 3,
-            separator: "-".into(),
-            position: NumberPosition::Suffix,
-        };
-        assert_eq!(run(rule, "a.jpg", 2), "a-005.jpg");
+    fn insert_and_delete_by_char() {
+        let mut r = rule(RuleKind::Insert, "X", "");
+        r.position = 2;
+        assert_eq!(run(&r, "あいう.txt"), "あいXう.txt");
+        r.position = 99;
+        assert_eq!(run(&r, "あ.txt"), "あX.txt");
+        r.position = -1;
+        assert_eq!(run(&r, "あ.txt"), "Xあ.txt");
+
+        let mut r = Rule::new(RuleKind::Delete);
+        r.position = 1;
+        assert_eq!(run(&r, "あいう.txt"), "あう.txt");
+        r.count = 2;
+        r.from = DeleteFrom::Start;
+        assert_eq!(run(&r, "あいう.txt"), "う.txt");
+        r.from = DeleteFrom::End;
+        assert_eq!(run(&r, "あいう.txt"), "あ.txt");
+        r.count = 9;
+        assert_eq!(run(&r, "あいう.txt"), ".txt");
     }
 
     #[test]
-    fn insert_and_remove_by_char() {
-        let ins = RenameRule::Insert {
-            position: 2,
-            value: "X".into(),
-        };
-        assert_eq!(run(ins, "あいう.txt", 0), "あいXう.txt");
-        let rem = RenameRule::Remove { start: 1, count: 1 };
-        assert_eq!(run(rem, "あいう.txt", 0), "あう.txt");
+    fn brackets_and_trim() {
+        let mut r = Rule::new(RuleKind::Paren);
+        assert_eq!(run(&r, "a(1)b（2）(x.txt"), "ab(x.txt");
+        assert_eq!(run(&r, "((a)b).txt"), "b).txt");
+        r.fullwidth = false;
+        assert_eq!(run(&r, "a(1)b（2）.txt"), "ab（2）.txt");
+        assert_eq!(run(&Rule::new(RuleKind::Bracket), "[x]a［y］.txt"), "a.txt");
+
+        let mut r = Rule::new(RuleKind::Trim);
+        assert_eq!(run(&r, " 　a 　.txt"), "a.txt");
+        r.side = Side::Start;
+        assert_eq!(run(&r, " a .txt"), "a .txt");
     }
 
     #[test]
-    fn width_convert_rule() {
-        let rule = RenameRule::WidthConvert {
-            direction: WidthDirection::ToFull,
-            alnum: true,
-            symbol: false,
-            space: false,
-            katakana: true,
-        };
-        assert_eq!(run(rule, "ab ｶﾞ.txt", 0), "ａｂ ガ.txt");
-    }
-
-    #[test]
-    fn choice_and_bool_fields() {
-        let mut rule = RenameRule::Case {
-            mode: CaseMode::Lower,
-        };
-        assert!(rule.set_choice(0, 2));
+    fn numbering_and_digits() {
+        let mut r = rule(RuleKind::Number, "-", "");
+        r.step = 2;
+        assert_eq!(run_with(&r, "a.jpg", 2, &[]), "005-a.jpg");
+        r.placement = Placement::Suffix;
+        assert_eq!(run_with(&r, "a.jpg", 2, &[]), "a-005.jpg");
         assert_eq!(
-            rule,
-            RenameRule::Case {
-                mode: CaseMode::Title
-            }
-        );
-        assert!(!rule.set_choice(0, 9));
-
-        let mut rule = RenameRule::templates()
-            .into_iter()
-            .find(|r| matches!(r, RenameRule::WidthConvert { .. }))
-            .unwrap();
-        assert!(rule.set_bool(4, true));
-        assert!(matches!(
-            rule,
-            RenameRule::WidthConvert { katakana: true, .. }
-        ));
-        match &rule.fields()[0].value {
-            FieldValue::Choice { options, selected } => {
-                assert_eq!(options.len(), 2);
-                assert_eq!(*selected, 0);
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn extension_modes() {
-        let rule = RenameRule::Extension {
-            mode: ExtensionMode::Lower,
-            extension: String::new(),
-        };
-        assert_eq!(run(rule, "A.JPG", 0), "A.jpg");
-        let rule = RenameRule::Extension {
-            mode: ExtensionMode::Replace,
-            extension: ".jpeg".into(),
-        };
-        assert_eq!(run(rule, "a.jpg", 0), "a.jpeg");
-    }
-
-    #[test]
-    fn title_case_works() {
-        let rule = RenameRule::Case {
-            mode: CaseMode::Title,
-        };
-        assert_eq!(run(rule, "hello WORLD-foo.txt", 0), "Hello World-Foo.txt");
-    }
-
-    #[test]
-    fn split_extension_edge_cases() {
-        assert_eq!(split_extension(".bashrc"), (".bashrc".into(), None));
-        assert_eq!(split_extension("a."), ("a.".into(), None));
-        assert_eq!(
-            split_extension("a.tar.gz"),
-            ("a.tar".into(), Some("gz".into()))
+            run(&Rule::new(RuleKind::Digits), "a1b22c3333.txt"),
+            "a001b022c3333.txt"
         );
     }
 
     #[test]
-    fn set_field_numbers() {
-        let mut rule = RenameRule::Remove { start: 0, count: 0 };
-        assert!(rule.set_field(1, "12"));
-        assert!(!rule.set_field(1, "x"));
-        assert!(rule.set_field(1, ""));
-        assert_eq!(rule, RenameRule::Remove { start: 0, count: 0 });
+    fn case_modes() {
+        assert_eq!(run(&rule(RuleKind::Case, "", ""), "AbC.TXT"), "abc.TXT");
+        assert_eq!(run(&rule(RuleKind::Case, "upper", ""), "ab.txt"), "AB.txt");
+        assert_eq!(
+            run(
+                &rule(RuleKind::Case, "title", ""),
+                "hello WORLD-foo 1st.txt"
+            ),
+            "Hello World-Foo 1st.txt"
+        );
+        assert_eq!(
+            run(&rule(RuleKind::ExtensionCase, "", ""), "A.JPG"),
+            "A.jpg"
+        );
     }
 
     #[test]
-    fn rules_serialize() {
-        for rule in RenameRule::templates() {
+    fn width_conversion() {
+        assert_eq!(
+            run(&Rule::new(RuleKind::Width), "ＡＢ１　ｶﾞ.txt"),
+            "AB1 ガ.txt"
+        );
+        assert_eq!(nfkc("Ａ：Ｂ", Platform::Windows), "A：B");
+        assert_eq!(nfkc("Ａ／Ｂ", Platform::Unix), "A／B");
+        let mut r = Rule::new(RuleKind::WidthTypes);
+        r.tofull = true;
+        r.symbol = false;
+        r.space = false;
+        r.katakana = true;
+        assert_eq!(run(&r, "ab ｶﾞ.txt"), "ａｂ ガ.txt");
+    }
+
+    #[test]
+    fn extension() {
+        assert_eq!(
+            run(&rule(RuleKind::Extension, ".jpeg", ""), "a.b.jpg"),
+            "a.b.jpeg"
+        );
+        assert_eq!(run(&rule(RuleKind::Extension, "", ""), "a.jpg"), "a");
+        assert_eq!(split_extension(".bashrc"), (".bashrc", ""));
+        assert_eq!(split_extension("..a.txt"), ("..a", ".txt"));
+        assert_eq!(split_extension("a."), ("a", "."));
+    }
+
+    #[test]
+    fn json_is_compatible_with_scriptable() {
+        let r: Rule = serde_json::from_str(
+            r#"{"type":"number","a":"_","start":"5","digits":null,"placement":"suffix","open":true}"#,
+        )
+        .unwrap();
+        assert_eq!((r.start, r.digits, r.placement), (5, 3, Placement::Suffix));
+        assert!(serde_json::from_str::<Rule>(r#"{"type":"unknown"}"#).is_err());
+        for kind in RuleKind::ALL {
+            let rule = Rule::new(*kind);
             let json = serde_json::to_string(&rule).unwrap();
-            let back: RenameRule = serde_json::from_str(&json).unwrap();
-            assert_eq!(rule, back);
+            assert!(json.contains(&format!(r#""type":"{}""#, kind.key())));
+            assert_eq!(serde_json::from_str::<Rule>(&json).unwrap(), rule);
         }
     }
 }

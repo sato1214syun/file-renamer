@@ -31,12 +31,7 @@ impl UndoJournal {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|e| RenamerError::io(dir, e))?;
-        }
-        let json =
-            serde_json::to_vec_pretty(self).map_err(|e| RenamerError::Other(e.to_string()))?;
-        fs::write(path, json).map_err(|e| RenamerError::io(path, e))
+        crate::write_json(path, self)
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -50,8 +45,7 @@ impl UndoJournal {
     }
 
     pub fn save_default(&self) -> Result<()> {
-        let path = Self::default_path()
-            .ok_or_else(|| RenamerError::Other("保存先を特定できません".into()))?;
+        let path = Self::default_path().ok_or_else(crate::no_data_dir)?;
         self.save_to(&path)
     }
 

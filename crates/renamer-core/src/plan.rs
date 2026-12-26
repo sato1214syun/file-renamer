@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::model::{CandidateStatus, FileEntry, PlanOptions, RenameCandidate};
-use crate::rule::{ApplyContext, CompiledRule, NameParts, RuleEntry};
+use crate::model::{CandidateStatus, FileEntry, RenameCandidate};
+use crate::rule::{ApplyContext, CompiledRule, Rule};
 use crate::token::parent_names;
 use crate::util::path_key;
 use crate::validate::validate_name;
@@ -27,7 +27,6 @@ pub struct PlanSummary {
     pub total: usize,
     pub ready: usize,
     pub unchanged: usize,
-    pub excluded: usize,
     pub errors: usize,
 }
 
@@ -53,11 +52,22 @@ impl RenamePlan {
             match &c.status {
                 CandidateStatus::Ready => s.ready += 1,
                 CandidateStatus::Unchanged => s.unchanged += 1,
-                CandidateStatus::Excluded => s.excluded += 1,
                 _ => s.errors += 1,
             }
         }
         s
+    }
+
+    /// 最初のエラーの説明（なければ None）。
+    pub fn first_error(&self) -> Option<String> {
+        if let Some(e) = &self.rule_error {
+            return Some(format!("ルール {}: {}", e.index + 1, e.message));
+        }
+        self.items.iter().find_map(|c| {
+            c.status
+                .error_message()
+                .map(|msg| format!("{msg}: {}", c.new_name))
+        })
     }
 
     /// 実行してよい状態か（ルールエラーなし・エラー 0 件・変更 1 件以上）。
@@ -70,20 +80,14 @@ impl RenamePlan {
 /// エントリにルールを順番に適用し、検証・衝突検出まで行ったプランを返す。
 ///
 /// `exists` はディスク上にパスが存在するかを返す関数（テストではモックに差し替え可能）。
-pub fn build_plan<F>(
-    entries: &[FileEntry],
-    rules: &[RuleEntry],
-    options: &PlanOptions,
-    excluded: &HashSet<PathBuf>,
-    exists: F,
-) -> RenamePlan
+pub fn build_plan<F>(entries: &[FileEntry], rules: &[Rule], exists: F) -> RenamePlan
 where
     F: Fn(&Path) -> bool,
 {
     let mut compiled: Vec<CompiledRule<'_>> = Vec::new();
     let mut rule_error = None;
-    for (index, entry) in rules.iter().enumerate().filter(|(_, r)| r.enabled) {
-        match entry.rule.compile() {
+    for (index, rule) in rules.iter().enumerate().filter(|(_, r)| r.enabled) {
+        match rule.compile() {
             Ok(c) => compiled.push(c),
             Err(message) => {
                 rule_error = Some(RuleError { index, message });
@@ -93,39 +97,27 @@ where
     }
 
     let mut items = Vec::with_capacity(entries.len());
-    let mut index = 0usize;
-
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         let source = entry.path.clone();
         let name = source
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        if excluded.contains(&source) {
-            items.push(RenameCandidate {
-                destination: source.clone(),
-                source,
-                new_name: name,
-                is_dir: entry.is_dir,
-                status: CandidateStatus::Excluded,
-            });
-            continue;
-        }
-
-        let (new_name, status) = if rule_error.is_some() {
-            (name.clone(), CandidateStatus::RuleError)
+        let (new_name, status) = if !exists(&source) {
+            (name, CandidateStatus::Invalid("見つかりません".into()))
+        } else if rule_error.is_some() {
+            (name, CandidateStatus::RuleError)
         } else {
             let parents = parent_names(&source);
             let ctx = ApplyContext {
                 index,
+                is_dir: entry.is_dir,
                 parents: &parents,
             };
-            let mut parts = NameParts::new(&name, entry.is_dir, options.include_extension);
-            for rule in &compiled {
-                rule.apply(&mut parts, &ctx);
-            }
-            let new_name = parts.into_name();
+            let new_name = compiled
+                .iter()
+                .fold(name.clone(), |name, rule| rule.apply(&name, &ctx));
             let status = if new_name == name {
                 CandidateStatus::Unchanged
             } else if let Err(msg) = validate_name(&new_name) {
@@ -135,7 +127,6 @@ where
             };
             (new_name, status)
         };
-        index += 1;
 
         let destination = if status == CandidateStatus::Ready {
             source.with_file_name(&new_name)
@@ -187,68 +178,54 @@ fn detect_conflicts<F: Fn(&Path) -> bool>(items: &mut [RenameCandidate], exists:
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
-    use crate::rule::{NumberPosition, RenameRule};
+    use crate::rule::RuleKind;
 
-    fn files(names: &[&str]) -> Vec<FileEntry> {
-        names
-            .iter()
-            .map(|n| FileEntry {
-                path: PathBuf::from("/data").join(n),
-                is_dir: false,
-            })
-            .collect()
-    }
-
-    fn plan(names: &[&str], rules: Vec<RenameRule>, on_disk: &[&str]) -> RenamePlan {
-        let disk: HashSet<PathBuf> = on_disk
-            .iter()
-            .map(|n| PathBuf::from("/data").join(n))
-            .collect();
-        let rules: Vec<RuleEntry> = rules.into_iter().map(RuleEntry::new).collect();
-        build_plan(
-            &files(names),
-            &rules,
-            &PlanOptions::default(),
-            &HashSet::new(),
-            |p| disk.contains(p),
-        )
-    }
-
-    fn replace(from: &str, to: &str) -> RenameRule {
-        RenameRule::Replace {
-            from: from.into(),
-            to: to.into(),
-            case_sensitive: true,
+    fn rule(kind: RuleKind, a: &str, b: &str) -> Rule {
+        Rule {
+            a: a.into(),
+            b: b.into(),
+            ..Rule::new(kind)
         }
     }
 
+    /// `names` を対象にする。`others` は対象外だがディスク上にある項目。
+    fn plan(names: &[&str], rules: &[Rule], others: &[&str]) -> RenamePlan {
+        let path = |n: &&str| PathBuf::from("/data").join(n);
+        let entries: Vec<FileEntry> = names
+            .iter()
+            .map(|n| FileEntry {
+                path: path(n),
+                is_dir: false,
+            })
+            .collect();
+        let disk: HashSet<PathBuf> = names.iter().chain(others).map(path).collect();
+        build_plan(&entries, rules, |p| disk.contains(p))
+    }
+
     #[test]
-    fn numbering_skips_excluded() {
-        let rules = vec![RuleEntry::new(RenameRule::Numbering {
-            start: 1,
-            step: 1,
-            digits: 2,
-            separator: "_".into(),
-            position: NumberPosition::Suffix,
-        })];
-        let entries = files(&["a.txt", "b.txt", "c.txt"]);
-        let excluded: HashSet<PathBuf> = [PathBuf::from("/data/b.txt")].into();
-        let p = build_plan(&entries, &rules, &PlanOptions::default(), &excluded, |_| {
-            false
-        });
-        assert_eq!(p.items[0].new_name, "a_01.txt");
-        assert_eq!(p.items[1].status, CandidateStatus::Excluded);
-        assert_eq!(p.items[2].new_name, "c_02.txt");
+    fn numbering_follows_entry_order() {
+        let p = plan(&["b.txt", "a.txt"], &[rule(RuleKind::Number, "_", "")], &[]);
+        assert_eq!(p.items[0].new_name, "001_b.txt");
+        assert_eq!(p.items[1].new_name, "002_a.txt");
+    }
+
+    #[test]
+    fn extension_is_split_again_for_each_rule() {
+        let rules = [
+            rule(RuleKind::Extension, "jpg", ""),
+            rule(RuleKind::Suffix, "_x", ""),
+        ];
+        assert_eq!(plan(&["a.txt"], &rules, &[]).items[0].new_name, "a_x.jpg");
     }
 
     #[test]
     fn parent_folder_from_path() {
         let p = plan(
             &["sub/a.txt"],
-            vec![RenameRule::Prefix {
-                value: r"\f1-\f0-".into(),
-            }],
+            &[rule(RuleKind::Prefix, r"\f1-\f0-", "")],
             &[],
         );
         assert_eq!(p.items[0].new_name, "data-sub-a.txt");
@@ -258,10 +235,7 @@ mod tests {
     fn duplicate_destinations_conflict() {
         let p = plan(
             &["a1.txt", "a2.txt"],
-            vec![RenameRule::RegexReplace {
-                pattern: r"\d".into(),
-                replacement: String::new(),
-            }],
+            &[rule(RuleKind::Regex, r"\d", "")],
             &[],
         );
         assert!(
@@ -270,24 +244,33 @@ mod tests {
                 .all(|c| matches!(c.status, CandidateStatus::Conflict(_)))
         );
         assert!(!p.can_execute());
+        assert_eq!(
+            p.first_error().as_deref(),
+            Some("変更後の名前が重複しています: a.txt")
+        );
     }
 
     #[test]
-    fn existing_file_conflict() {
-        let p = plan(
-            &["a.txt"],
-            vec![RenameRule::Prefix { value: "x".into() }],
-            &["a.txt", "xa.txt"],
-        );
+    fn existing_and_missing_files() {
+        let rules = [rule(RuleKind::Prefix, "x", "")];
+        let p = plan(&["a.txt"], &rules, &["xa.txt"]);
         assert!(matches!(p.items[0].status, CandidateStatus::Conflict(_)));
+
+        let entry = FileEntry {
+            path: "/data/gone.txt".into(),
+            is_dir: false,
+        };
+        let p = build_plan(&[entry], &rules, |_| false);
+        assert!(matches!(p.items[0].status, CandidateStatus::Invalid(_)));
     }
 
     #[test]
     fn swap_names_is_allowed() {
+        let replace = |a, b| rule(RuleKind::Replace, a, b);
         let p = plan(
             &["a.txt", "b.txt"],
-            vec![replace("a", "x"), replace("b", "a"), replace("x", "b")],
-            &["a.txt", "b.txt"],
+            &[replace("a", "x"), replace("b", "a"), replace("x", "b")],
+            &[],
         );
         assert_eq!(p.summary().ready, 2);
         assert!(p.can_execute());
@@ -295,35 +278,19 @@ mod tests {
 
     #[test]
     fn invalid_name_reported() {
-        let p = plan(
-            &["a.txt"],
-            vec![RenameRule::Suffix { value: "/".into() }],
-            &[],
-        );
+        let p = plan(&["a.txt"], &[rule(RuleKind::Suffix, "/", "")], &[]);
         assert!(matches!(p.items[0].status, CandidateStatus::Invalid(_)));
     }
 
     #[test]
     fn rule_error_reports_index() {
-        let mut rules: Vec<RuleEntry> = vec![
-            RuleEntry::new(RenameRule::RegexReplace {
-                pattern: "(".into(),
-                replacement: String::new(),
-            }),
-            RuleEntry::new(replace("a", "b")),
-            RuleEntry::new(RenameRule::RegexReplace {
-                pattern: "[".into(),
-                replacement: String::new(),
-            }),
+        let mut rules = [
+            rule(RuleKind::Regex, "(", ""),
+            rule(RuleKind::Replace, "a", "b"),
+            rule(RuleKind::Regex, "[", ""),
         ];
         rules[0].enabled = false;
-        let p = build_plan(
-            &files(&["a.txt", "b.txt"]),
-            &rules,
-            &PlanOptions::default(),
-            &HashSet::new(),
-            |_| false,
-        );
+        let p = plan(&["a.txt", "b.txt"], &rules, &[]);
         assert_eq!(p.rule_error.as_ref().map(|e| e.index), Some(2));
         assert_eq!(p.summary().errors, 2);
         assert!(!p.can_execute());

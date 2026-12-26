@@ -1,43 +1,46 @@
-//! 前回終了時の状態（ルール・オプション・テーマ・各領域のサイズ）を自動保存・復元する。
+//! 前回終了時の状態（編集中のルール・表示設定・開いていたフォルダ）を自動保存・復元する。
 
 use std::path::PathBuf;
 
-use renamer_fs::Preset;
+use renamer_core::{Rule, legacy::migrate_preset};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::theme::ThemeMode;
 
-/// 境界のドラッグで変えられる各領域のサイズ（px）。
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Layout {
-    /// 左パネル（ルール）の幅
-    pub left_width: f32,
-    pub preset_height: f32,
-    pub rule_list_height: f32,
-    pub editor_height: f32,
-    /// 「現在の名前」「新しい名前」列の幅（「場所」は残り幅）
-    pub column_widths: [f32; 2],
-}
+pub const DEFAULT_LEFT_WIDTH: f32 = 400.0;
 
-impl Default for Layout {
-    fn default() -> Self {
-        Self {
-            left_width: 420.0,
-            preset_height: 90.0,
-            rule_list_height: 180.0,
-            editor_height: 260.0,
-            column_widths: [320.0, 320.0],
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
-    pub preset: Preset,
+    pub rules: Vec<Rule>,
+    /// 各ルールの設定欄を開いているか（`rules` と同じ並び）
+    pub open: Vec<bool>,
+    /// 読み出しているルールセットの名前（なければ空）
+    pub loaded_set: String,
     pub theme: ThemeMode,
-    pub layout: Layout,
+    pub compact: bool,
+    pub hide_same: bool,
+    pub show_hidden: bool,
+    pub last_folder: Option<PathBuf>,
+    /// 左カラムの幅
+    pub left_width: f32,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            open: Vec::new(),
+            loaded_set: String::new(),
+            theme: ThemeMode::default(),
+            compact: false,
+            hide_same: false,
+            show_hidden: false,
+            last_folder: None,
+            left_width: DEFAULT_LEFT_WIDTH,
+        }
+    }
 }
 
 impl Session {
@@ -45,20 +48,55 @@ impl Session {
         renamer_fs::app_data_dir().map(|d| d.join("session.json"))
     }
 
-    pub fn load() -> Option<Self> {
-        let bytes = std::fs::read(Self::path()?).ok()?;
-        serde_json::from_slice(&bytes).ok()
+    pub fn load() -> Self {
+        Self::path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(Self::from_json)
+            .unwrap_or_default()
     }
 
-    pub fn to_json(&self) -> Option<String> {
-        serde_json::to_string_pretty(self).ok()
-    }
-
-    pub fn write_json(json: &str) -> std::io::Result<()> {
-        let path = Self::path().ok_or_else(|| std::io::Error::other("保存先を特定できません"))?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+    fn from_json(value: Value) -> Option<Self> {
+        if value.get("rules").is_some() {
+            return serde_json::from_value(value).ok();
         }
-        std::fs::write(path, json)
+        // v0.4 以前の形式
+        let preset = value.get("preset")?;
+        Some(Self {
+            rules: migrate_preset(preset),
+            theme: serde_json::from_value(value["theme"].clone()).unwrap_or_default(),
+            show_hidden: preset["scan_options"]["include_hidden"]
+                .as_bool()
+                .unwrap_or(false),
+            left_width: value["layout"]["left_width"]
+                .as_f64()
+                .map_or(DEFAULT_LEFT_WIDTH, |w| w as f32),
+            ..Self::default()
+        })
+    }
+
+    pub fn save(&self) -> renamer_core::Result<()> {
+        match Self::path() {
+            Some(path) => renamer_fs::write_json(&path, self),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_old_and_new_sessions() {
+        let old = r#"{"preset":{"rules":[{"enabled":true,"rule":{"type":"case","mode":"Title"}}],
+            "scan_options":{"include_hidden":true}},"theme":"Dark","layout":{"left_width":442.0}}"#;
+        let s = Session::from_json(serde_json::from_str(old).unwrap()).unwrap();
+        assert_eq!(s.rules[0].a, "title");
+        assert_eq!(s.theme, ThemeMode::Dark);
+        assert!(s.show_hidden);
+        assert_eq!(s.left_width, 442.0);
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(Session::from_json(json).unwrap(), s);
     }
 }
